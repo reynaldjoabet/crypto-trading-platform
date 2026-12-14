@@ -27,7 +27,7 @@ object Dependencies {
     // --- DB ---
     val skunk    = "2.0.0-RC3"
     val hikaricp = "7.1.0"
-    val flyway   = "13.13.0"
+    val flyway   = "13.14.0"
     val postgres = "42.7.15"
 
     // --- Security ---
@@ -35,7 +35,7 @@ object Dependencies {
     val bouncycastle     = "1.87" // keep both BC artifacts in lockstep
     val password4j       = "1.8.4"
     val auth0            = "4.6.2"
-    val nimbusJoseJwt    = "10.11"
+    val nimbusJoseJwt    = "10.11.1"
     val nimbusOauth2Oidc = "11.39.1"
     val vault            = "5.1.0"
 
@@ -45,10 +45,10 @@ object Dependencies {
 
     // --- Cache ---
     val caffeine = "3.3.1"
-    val redisson = "4.8.0"
+    val redisson = "4.9.0"
 
     // --- Observability ---
-    val datadog = "2.62.0"
+    val datadog = "2.63.0"
     val kamon   = "2.8.1"
     val otel4s  = "1.2.0"
 
