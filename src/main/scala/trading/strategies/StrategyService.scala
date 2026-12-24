@@ -25,18 +25,13 @@ object StrategyService {
     new StrategyService[F] {
       def listPublished: F[List[Strategy]] =
         repo.listPublished
-      def get(id: StrategyId): F[Strategy] = {
-        repo.find(id).flatMap {
-          case Some(s) => s.pure[F]
-          case None    => Sync[F].raiseError(AppError.NotFound("strategy", id.value.toString))
-        }
-      }
+      def get(id: StrategyId): F[Strategy] =
+        repo.find(id).flatMap(_.liftTo[F](notFound(id)))
       def publish(id: StrategyId): F[Strategy] = {
         for {
-          s   <- get(id)
-          now <- Clock[F].realTimeInstant
-          out  = s.copy(isPublished = true, updatedAt = now)
-          _   <- repo.upsert(out)
+          now    <- Clock[F].realTimeInstant
+          stored <- repo.publish(id, now)
+          out    <- stored.liftTo[F](notFound(id))
         } yield out
       }
       def upsert(s: Strategy): F[Unit] =
@@ -45,6 +40,9 @@ object StrategyService {
         repo.listComponents
       def upsertComponent(c: StrategyComponent): F[Unit] =
         repo.upsertComponent(c)
+
+      private def notFound(id: StrategyId): AppError =
+        AppError.NotFound("strategy", id.value.toString)
     }
   }
 

@@ -7,7 +7,6 @@ import cats.syntax.all.*
 import trading.domain.accounts.*
 import trading.domain.ids.*
 import trading.domain.money.*
-import trading.domain.AppError
 import trading.persistence.AccountRepo
 
 trait AccountService[F[_]] {
@@ -36,28 +35,16 @@ object AccountService {
       def withdraw(userId: UserId, ccy: CurrencyCode, amt: Amount, reference: String): F[Unit] = {
         for {
           cash <- repo.findOrCreate(Some(userId), AccountKind.Cash, ccy)
-          bal  <- repo.balance(cash.id, ccy)
-          _    <- {
-            if bal.available >= amt.value then Sync[F].unit
-            else Sync[F].raiseError[Unit](AppError.InsufficientFunds(amt.value, bal.available))
-          }
-          omni    <- repo.findOrCreate(None, AccountKind.ExchangeOmnibus, ccy)
-          entries <- pair(cash.id, omni.id, amt, ccy, reference, customerCredits = false)
-          _       <- repo.post(entries)
+          omni <- repo.findOrCreate(None, AccountKind.ExchangeOmnibus, ccy)
+          _    <- move(cash, omni, amt, reference)
         } yield ()
       }
 
       def reserve(userId: UserId, ccy: CurrencyCode, amt: Amount, reference: String): F[Unit] = {
         for {
-          cash <- repo.findOrCreate(Some(userId), AccountKind.Cash, ccy)
-          bal  <- repo.balance(cash.id, ccy)
-          _    <- {
-            if bal.available >= amt.value then Sync[F].unit
-            else Sync[F].raiseError[Unit](AppError.InsufficientFunds(amt.value, bal.available))
-          }
+          cash    <- repo.findOrCreate(Some(userId), AccountKind.Cash, ccy)
           trading <- repo.findOrCreate(Some(userId), AccountKind.Trading, ccy)
-          entries <- pair(cash.id, trading.id, amt, ccy, reference, customerCredits = false)
-          _       <- repo.post(entries)
+          _       <- move(cash, trading, amt, reference)
         } yield ()
       }
 
@@ -65,8 +52,7 @@ object AccountService {
         for {
           trading <- repo.findOrCreate(Some(userId), AccountKind.Trading, ccy)
           cash    <- repo.findOrCreate(Some(userId), AccountKind.Cash, ccy)
-          entries <- pair(trading.id, cash.id, amt, ccy, reference, customerCredits = false)
-          _       <- repo.post(entries)
+          _       <- move(trading, cash, amt, reference)
         } yield ()
       }
 
@@ -75,6 +61,17 @@ object AccountService {
           cash <- repo.findOrCreate(Some(userId), AccountKind.Cash, ccy)
           bal  <- repo.balance(cash.id, ccy)
         } yield bal
+      }
+
+      /**
+        * Moves money out of `from`, or fails with InsufficientFunds and writes nothing.
+        */
+      private def move(from: Account, to: Account, amt: Amount, reference: String): F[Unit] = {
+        for {
+          entries <- pair(from.id, to.id, amt, from.currency, reference, customerCredits = false)
+          result  <- repo.postIfCovered(from, amt, entries)
+          _       <- result.liftTo[F]
+        } yield ()
       }
 
       /**

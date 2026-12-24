@@ -6,16 +6,31 @@ import cats.syntax.all.*
 import trading.domain.accounts.*
 import trading.domain.ids.*
 import trading.domain.money.*
+import trading.domain.AppError
 import skunk.*
 import skunk.codec.all.*
 import skunk.implicits.*
-import io.github.iltotore.iron.*
 
 trait AccountRepo[F[_]] {
 
   def find(id: AccountId): F[Option[Account]]
   def findOrCreate(userId: Option[UserId], kind: AccountKind, ccy: CurrencyCode): F[Account]
+
+  /**
+    * Writes the entries in one statement: all or none.
+    */
   def post(entries: List[LedgerEntry]): F[Unit]
+
+  /**
+    * Writes the entries only if `source` holds at least `amount`. The check and the write happen
+    * under a lock on the source account, so concurrent calls can't spend the same money twice.
+    */
+  def postIfCovered(
+      source: Account,
+      amount: Amount,
+      entries: List[LedgerEntry]
+  ): F[Either[AppError.InsufficientFunds, Unit]]
+
   def balance(id: AccountId, ccy: CurrencyCode): F[Balance]
 
 }
@@ -28,25 +43,23 @@ object AccountRepo {
     sql"""SELECT id, user_id, kind, currency, created_at
           FROM accounts WHERE id = $accountIdC""".query(accountCodec)
 
-  private val selectByOwnerKindCurrency
-      : Query[(Option[UserId], AccountKind, CurrencyCode), Account] = {
-    sql"""SELECT id, user_id, kind, currency, created_at
-          FROM accounts
-          WHERE user_id IS NOT DISTINCT FROM ${userIdC.opt}
-            AND kind = $accountKindC
-            AND currency = $currencyC""".query(accountCodec)
+  // Get or create in one statement. The unique constraint is NULLS NOT DISTINCT, so this also finds
+  // platform accounts (user_id IS NULL), and two requests at once end up with the same account.
+  private val findOrInsertAccount: Query[Account, Account] = {
+    sql"""INSERT INTO accounts (id, user_id, kind, currency, created_at)
+          VALUES ($accountCodec)
+          ON CONFLICT (user_id, kind, currency) DO SELECT
+          RETURNING id, user_id, kind, currency, created_at""".query(accountCodec)
   }
 
-  private val insertAccount: Command[
-    (AccountId, Option[UserId], AccountKind, trading.domain.money.CurrencyCode, java.time.Instant)
-  ] =
-    sql"""INSERT INTO accounts (id, user_id, kind, currency, created_at)
-          VALUES ($accountIdC, ${userIdC.opt}, $accountKindC, $currencyC, $instantTz)""".command
+  // NO KEY UPDATE: FOR UPDATE would also block ledger inserts that refer to this account.
+  private val lockAccount: Query[AccountId, AccountId] =
+    sql"SELECT id FROM accounts WHERE id = $accountIdC FOR NO KEY UPDATE".query(accountIdC)
 
-  private val insertLedgerEntry: Command[LedgerEntry] = {
+  private def insertLedgerEntries(entries: List[LedgerEntry]): Command[entries.type] = {
     sql"""INSERT INTO ledger_entries
             (id, account_id, direction, amount, currency, reference, posted_at)
-          VALUES ($entryCodec)""".command
+          VALUES ${entryCodec.values.list(entries)}""".command
   }
 
   // Available balance = sum(credits) - sum(debits) for the (account, currency) pair.
@@ -66,32 +79,40 @@ object AccountRepo {
         pool.use(_.prepare(selectById).flatMap(_.option(id)))
 
       def findOrCreate(userId: Option[UserId], kind: AccountKind, ccy: CurrencyCode): F[Account] = {
+        for {
+          now    <- Clock[F].realTimeInstant
+          id     <- cats.effect.std.UUIDGen[F].randomUUID
+          account = Account(AccountId(id), userId, kind, ccy, now)
+          stored <- pool.use(_.prepare(findOrInsertAccount).flatMap(_.unique(account)))
+        } yield stored
+      }
+
+      def post(entries: List[LedgerEntry]): F[Unit] =
+        pool.use(insertEntries(_, entries))
+
+      def postIfCovered(
+          source: Account,
+          amount: Amount,
+          entries: List[LedgerEntry]
+      ): F[Either[AppError.InsufficientFunds, Unit]] = {
         pool.use { s =>
-          s.prepare(selectByOwnerKindCurrency).flatMap(_.option((userId, kind, ccy))).flatMap {
-            case Some(a) => a.pure[F]
-            case None    =>
-              for {
-                now <- Clock[F].realTimeInstant
-                id  <- cats.effect.std.UUIDGen[F].randomUUID
-                acc  = Account(AccountId(id), userId, kind, ccy, now)
-                _   <-
-                  s
-                    .prepare(insertAccount)
-                    .flatMap(_.execute((acc.id, acc.userId, acc.kind, acc.currency, acc.createdAt)))
-              } yield acc
+          s.transaction.use { _ =>
+            for {
+              _ <- s.prepare(lockAccount).flatMap(_.unique(source.id))
+              // A statement of its own, after the lock: it sees what the previous holder committed.
+              available <- s.prepare(selectBalance).flatMap(_.unique((source.id, source.currency)))
+              result    <- {
+                if (available >= amount.value) insertEntries(s, entries).map(_.asRight)
+                else AppError.InsufficientFunds(amount.value, available).asLeft.pure[F]
+              }
+            } yield result
           }
         }
       }
 
-      def post(entries: List[LedgerEntry]): F[Unit] = {
-        // Single transaction: all or none. Skunk doesn't have a `transactional` combinator on
-        // bare Session — we use `transaction.use` to ensure rollback on any failure.
-        pool.use { s =>
-          s.transaction.use { _ =>
-            s.prepare(insertLedgerEntry).flatMap(pc => entries.traverse_(pc.execute))
-          }
-        }
-      }
+      private def insertEntries(s: Session[F], entries: List[LedgerEntry]): F[Unit] =
+        if (entries.isEmpty) Concurrent[F].unit
+        else s.prepare(insertLedgerEntries(entries)).flatMap(_.execute(entries)).void
 
       def balance(id: AccountId, ccy: CurrencyCode): F[Balance] = {
         pool.use(_.prepare(selectBalance).flatMap(_.unique((id, ccy)))).map { net =>

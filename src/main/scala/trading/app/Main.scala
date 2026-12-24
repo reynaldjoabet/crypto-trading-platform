@@ -160,8 +160,8 @@ object Main extends IOApp.Simple {
                        createdAt = now,
                        updatedAt = now
                      )
-              _ <- repo.upsert(user)
-            } yield Right(Principal(user, claims.scopes)): Either[AppError, Principal]
+              stored <- repo.findOrCreate(user)
+            } yield Right(Principal(stored, claims.scopes)): Either[AppError, Principal]
         }
       }
     }

@@ -1,7 +1,5 @@
 package trading.orders
 
-import java.time.Instant
-
 import cats.effect.*
 import cats.effect.std.UUIDGen
 import cats.syntax.all.*
@@ -79,67 +77,74 @@ object OrderService {
           ack     <- venue.submit(intent).attempt
           updated <- ack match {
                        case Right(a) =>
-                         orders.markSubmitted(intent.id, a.venueOrderId, a.acceptedAt) *>
-                           orders.find(intent.id).map(_.getOrElse(order))
+                         orders.markSubmitted(intent.id, a.venueOrderId, a.acceptedAt).flatMap {
+                           case Some(submitted) => submitted.pure[F]
+                           // Cancelled while the venue was accepting it: withdraw it there too.
+                           case None => venue.cancel(a.venueOrderId) *> getOrder(intent.id)
+                         }
                        case Left(t) =>
                          Logger[F].error(t)(s"venue submit failed for ${intent.id}") *>
-                           orders
-                             .transition(intent.id, OrderStatus.Rejected, now)
-                             .as(
-                               order.copy(status = OrderStatus.Rejected, lastEventAt = now)
-                             )
+                           orders.transition(intent.id, OrderStatus.Rejected, now).flatMap {
+                             case Some(rejected) => rejected.pure[F]
+                             case None           => getOrder(intent.id)
+                           }
                      }
         } yield updated
       }
 
       def cancel(id: OrderId): F[Unit] = {
         for {
-          ord <- orders.find(id).flatMap {
-                   case Some(o) => o.pure[F]
-                   case None    => Async[F].raiseError(AppError.NotFound("order", id.value.toString))
-                 }
-          _ <- {
-            if ord.isTerminal then Async[F].raiseError(AppError.Conflict("order is terminal"))
+          ord <- getOrder(id)
+          _   <- {
+            if (ord.isTerminal) Async[F].raiseError(AppError.Conflict("order is terminal"))
             else Async[F].unit
           }
-          inst <- instruments.get(ord.intent.instrumentId)
-          ex   <- selectExchange(inst.venue)
-          _    <- ord.venueOrderId.fold(Async[F].unit)(ex.cancel)
-          now  <- Clock[F].realTimeInstant
-          _    <- orders.transition(id, OrderStatus.Cancelled, now)
+          inst    <- instruments.get(ord.intent.instrumentId)
+          ex      <- selectExchange(inst.venue)
+          _       <- ord.venueOrderId.fold(Async[F].unit)(ex.cancel)
+          now     <- Clock[F].realTimeInstant
+          changed <- orders.transition(id, OrderStatus.Cancelled, now)
+          // It was filled or cancelled between our read and this write.
+          _ <- changed.liftTo[F](AppError.Conflict("order is terminal"))
         } yield ()
       }
 
       def reconcile(id: OrderId): F[Order] = {
         for {
-          ord <- orders.find(id).flatMap {
-                   case Some(o) => o.pure[F]
-                   case None    => Async[F].raiseError(AppError.NotFound("order", id.value.toString))
-                 }
-          inst  <- instruments.get(ord.intent.instrumentId)
-          ex    <- selectExchange(inst.venue)
-          fills <- ord.venueOrderId.fold(Async[F].pure(List.empty[VenueFill]))(ex.fetchFills)
-          now   <- Clock[F].realTimeInstant
-          _     <- fills.traverse_(applyFill(ord, _, now))
-          // If cumulative fills meet quantity, mark Filled (the repo only sets PartiallyFilled).
-          refreshed <- orders.find(id).map(_.getOrElse(ord))
-          _         <- {
-            if refreshed.filledQty.value >= refreshed.intent.quantity.value then orders.transition(
-              id,
-              OrderStatus.Filled,
-              now
-            )
-            else Async[F].unit
-          }
-          final_ <- orders.find(id).map(_.getOrElse(refreshed))
-        } yield final_
+          ord    <- getOrder(id)
+          inst   <- instruments.get(ord.intent.instrumentId)
+          ex     <- selectExchange(inst.venue)
+          fills  <- ord.venueOrderId.fold(Async[F].pure(List.empty[VenueFill]))(ex.fetchFills)
+          trades <- fills.traverse(toTrade(id, _))
+          now    <- Clock[F].realTimeInstant
+          stored <- orders.recordTrades(id, trades, now)
+          order  <- stored.liftTo[F](orderNotFound(id))
+        } yield order
       }
 
       def list(accountId: AccountId, limit: Int): F[List[Order]] =
         orders.listForAccount(accountId, limit)
 
-      private def applyFill(ord: Order, f: VenueFill, now: Instant): F[Unit] =
-        orders.applyFill(ord.intent.id, f.quantity.value, Some(f.price.value), now)
+      private def getOrder(id: OrderId): F[Order] =
+        orders.find(id).flatMap(_.liftTo[F](orderNotFound(id)))
+
+      private def orderNotFound(id: OrderId): AppError =
+        AppError.NotFound("order", id.value.toString)
+
+      private def toTrade(orderId: OrderId, f: VenueFill): F[Trade] = {
+        UUIDGen[F].randomUUID.map { id =>
+          Trade(
+            TradeId(id),
+            orderId,
+            f.venueTradeId,
+            f.price,
+            f.quantity,
+            f.fee,
+            f.feeCurrency,
+            f.executedAt
+          )
+        }
+      }
 
       private def notionalFor(intent: OrderIntent /*inst: Instrument*/ ): Option[Amount] =
         intent.limitPrice

@@ -40,19 +40,19 @@ object InstrumentService {
           venue: Venue
       ): F[Instrument] = {
         for {
-          existing <- repo.findBySymbol(symbol)
-          _        <- existing.fold(Sync[F].unit)(_ =>
-                 Sync[F].raiseError[Unit](AppError.Conflict(s"symbol ${symbol.value} exists"))
-               )
-          uid <- UUIDGen[F].randomUUID
-          now <- Clock[F].realTimeInstant
-          inst = Instrument(InstrumentId(uid), symbol, base, quote, venue, isActive = true, now)
-          _   <- repo.upsert(inst)
+          uid     <- UUIDGen[F].randomUUID
+          now     <- Clock[F].realTimeInstant
+          inst     = Instrument(InstrumentId(uid), symbol, base, quote, venue, isActive = true, now)
+          created <- repo.insert(inst)
+          _       <- Sync[F].raiseUnless(created)(AppError.Conflict(s"symbol ${symbol.value} exists"))
         } yield inst
       }
 
-      def setActive(id: InstrumentId, active: Boolean): F[Unit] =
-        repo.setActive(id, active)
+      def setActive(id: InstrumentId, active: Boolean): F[Unit] = {
+        repo.setActive(id, active).flatMap { found =>
+          Sync[F].raiseUnless(found)(AppError.NotFound("instrument", id.value.toString))
+        }
+      }
     }
   }
 

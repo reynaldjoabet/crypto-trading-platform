@@ -30,6 +30,9 @@ object Database {
   /**
     * Run Flyway against the JDBC URL derived from skunk config. We keep Flyway in JDBC-land so we
     * don't have to reinvent migration ordering on top of skunk.
+    *
+    * There is no `baselineOnMigrate`: on a database that has tables but no Flyway history it would
+    * record V001 as applied without running it. Failing is better.
     */
   def migrate[F[_]: Sync: Logger](cfg: DbConfig): F[Int] = {
     Sync[F]
@@ -39,12 +42,18 @@ object Database {
           .configure()
           .dataSource(url, cfg.user, cfg.password)
           .locations("classpath:db/migrations")
-          .baselineOnMigrate(true)
           .load()
         fw.migrate().migrationsExecuted
       }
       .flatTap(n => Logger[F].info(s"Flyway applied $n migration(s)"))
   }
+
+  // A request that can't get a lock fails, instead of holding one of the pool's sessions, and a
+  // transaction that was left open can't keep its locks.
+  private val lockLimits = Map(
+    "lock_timeout"                        -> "3s",
+    "idle_in_transaction_session_timeout" -> "10s"
+  )
 
   /**
     * A skunk session pool wired from [[DbConfig]].
@@ -62,6 +71,7 @@ object Database {
       .withUserAndPassword(cfg.user, cfg.password)
       .withDatabase(cfg.database)
       .withReadTimeout(cfg.connectTimeout)
+      .withConnectionParameters(Session.DefaultConnectionParameters ++ lockLimits)
       .pooled(max = cfg.poolSize)
       .evalTap(_ =>
         Logger[F].info(s"Postgres pool ready (host=${cfg.host}:${cfg.port} db=${cfg.database} size=${cfg.poolSize})")

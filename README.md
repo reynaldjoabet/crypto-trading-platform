@@ -60,6 +60,8 @@ Refinement happens at **two boundaries**:
 User balances are *derived*, never stored as a column. Every transfer is a debit/credit pair
 written inside one transaction; available balance for `(account, currency)` is
 `SUM(credit) - SUM(debit)`. This is auditable and makes refunds/reversals trivial.
+Money that leaves an account (withdraw, reserve, release) is checked and written under a row lock on
+that account, so concurrent requests can't spend the same balance twice.
 
 ### Auth
 `Authorization: Bearer <jwt>` → read `kid` from the header → fetch the matching JWKS key →
@@ -69,8 +71,9 @@ mapping (DB lookup + first-login provisioning) is injected, keeping `auth` free 
 
 ### Order lifecycle
 `place` → persist `Pending` → submit to venue → `Submitted` (or `Rejected`). `reconcile`
-pulls fills and advances `PartiallyFilled`/`Filled`. State is persisted via a single 17-column
-`orderCodec`; status transitions are scoped UPDATEs.
+stores the venue's fills in `trades`, once per venue trade id, and computes the filled quantity,
+average price and `PartiallyFilled`/`Filled` from them, so it is safe to repeat. A terminal order
+never changes status again.
 
 ---
 
@@ -116,6 +119,7 @@ overrides (twelve-factor). Key variables (see `.env.example` for the full list):
 
 ```bash
 sbt compile      # zero warnings, zero errors
+sbt test         # needs Docker: the repositories are tested on PostgreSQL 19
 sbt run          # boots both servers
 sbt stage        # runnable artifact under target/universal/stage/
 ```
