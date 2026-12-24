@@ -4,7 +4,8 @@ ThisBuild / scalaVersion      := "3.9.0"
 ThisBuild / organization      := "io.trading"
 ThisBuild / version           := "0.1.0-SNAPSHOT"
 ThisBuild / scalafmtOnCompile := false
-//ThisBuild / Test / fork := true
+// The tests share one PostgreSQL container per JVM, which is removed when that JVM ends.
+ThisBuild / Test / fork := true
 //ThisBuild / Test / parallelExecution := false
 
 ThisBuild / scalacOptions := Seq(
